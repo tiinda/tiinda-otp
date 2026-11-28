@@ -50,6 +50,31 @@ module.exports = function brancherOperateur(app, o) {
   const creditPourFcfa = (f) => { const p = PACKS.find((x) => x.fcfa === f); return p ? p.eur : Math.floor((Number(f || 0) / TAUX_FCFA) * 100) / 100; };
   const MOYENS = { especes: 'Espèces', mtn: 'MTN Mobile Money', airtel: 'Airtel Money' };
 
+  /* ── Envoi WhatsApp (remplace les SMS de la caisse) ───────────────────────
+     Les SMS vers le Congo depuis un numéro américain échouent : tout part par WhatsApp.
+     - Avec un modèle approuvé (sid) : le message part à tout moment.
+     - Sans modèle : message libre, reçu seulement si le destinataire a écrit au WhatsApp Tiinda dans les dernières 24 h.
+     - SMS de secours seulement si la variable SMS_SECOURS vaut 1 (désactivé par défaut). */
+  async function envoyerWhatsApp(tel, opts) {
+    opts = opts || {};
+    const to = normTel(tel);   // ex. « 06 586 84 41 » devient +242065868441
+    if (!twilio) return { ok: false, canal: null, erreur: 'twilio_absent' };
+    if (!process.env.TWILIO_WHATSAPP_FROM) return { ok: false, canal: null, erreur: 'TWILIO_WHATSAPP_FROM manquant' };
+    let erreur = null;
+    try {
+      const msg = { from: 'whatsapp:' + process.env.TWILIO_WHATSAPP_FROM, to: 'whatsapp:' + to };
+      if (opts.sid) { msg.contentSid = opts.sid; msg.contentVariables = JSON.stringify(opts.vars || {}); }
+      else msg.body = opts.texte;
+      await twilio.messages.create(msg);
+      return { ok: true, canal: 'whatsapp', erreur: null };
+    } catch (e) { erreur = 'WhatsApp : ' + e.message; console.warn('whatsapp ' + (opts.motif || '') + ' :', e.message); }
+    if (process.env.SMS_SECOURS === '1' && process.env.TWILIO_SMS_FROM && opts.texte) {
+      try { await twilio.messages.create({ from: process.env.TWILIO_SMS_FROM, to, body: opts.texte }); return { ok: true, canal: 'sms', erreur }; }
+      catch (e) { erreur += ' ; SMS : ' + e.message; }
+    }
+    return { ok: false, canal: null, erreur };
+  }
+
   function signer(prefixe, obj, dureeMs) {
     const payload = b64url(JSON.stringify(Object.assign({}, obj, { exp: Date.now() + dureeMs })));
     const sig = b64url(crypto.createHmac('sha256', SESSION_KEY).update(prefixe + ':' + payload).digest());
@@ -469,7 +494,7 @@ module.exports = function brancherOperateur(app, o) {
     return prefixe + '-' + j + '-' + String((r.count || 0) + 1).padStart(4, '0') + aleatoire(1, '0123456789');
   }
 
-  /* L'agent encaisse : la demande part chez James, qui envoie le code par SMS au client. */
+  /* L'agent encaisse : la demande part chez James, qui envoie le code par WhatsApp au client. */
   app.post('/op/recharge', requireOp, async (req, res) => {
     try {
       const b = req.body || {};
@@ -550,15 +575,13 @@ module.exports = function brancherOperateur(app, o) {
     } catch (err) { erreurServeur(res, 'caisse', err); }
   });
 
-  /* ── Envoi d'une alerte à James : SMS (OP_ALERTE_TEL) + e-mail (ADMIN_EMAIL) ── */
+  /* ── Envoi d'une alerte à James : WhatsApp (OP_ALERTE_TEL) + e-mail (ADMIN_EMAIL) ── */
   async function alerterJames(sujet, texte, html) {
     const h = horodatage();
     texte = texte + ' Le ' + h.texte + '.';
     html = (html || '<p>' + texte + '</p>') + '<p style="color:#4A5578;font-size:13px">Envoyé le ' + h.texte + '.</p>';
     const tel = process.env.OP_ALERTE_TEL;
-    if (tel && process.env.TWILIO_SMS_FROM && twilio) {
-      try { await twilio.messages.create({ from: process.env.TWILIO_SMS_FROM, to: tel, body: texte }); } catch (e) { console.warn('SMS alerte :', e.message); }
-    }
+    if (tel) await envoyerWhatsApp(tel, { sid: process.env.TWILIO_WA_ALERTE_SID, vars: { '1': texte }, texte: 'Alerte Tiinda : ' + texte, motif: 'alerte' });
     const mail = process.env.ADMIN_EMAIL, cle = process.env.RESEND_API_KEY;
     if (mail && cle) {
       try {
@@ -731,7 +754,7 @@ module.exports = function brancherOperateur(app, o) {
     try { res.json(await corrigerCloture((req.body || {}).id, req.body || {}, 'le responsable')); } catch (err) { erreurServeur(res, 'admin modifier', err); }
   });
 
-  /* Clôture : James est prévenu tout de suite, par e-mail (ADMIN_EMAIL) et par SMS (OP_ALERTE_TEL, ex. +33612345678).
+  /* Clôture : James est prévenu tout de suite, par e-mail (ADMIN_EMAIL) et par WhatsApp (OP_ALERTE_TEL, ex. +33612345678).
      L'agent peut toujours clôturer, même avec un écart. */
   async function alerterCloture(op, c) {
     const f = (n) => Math.round(Number(n || 0)).toLocaleString('fr-FR').replace(/\u202f|\u00a0/g, ' ');
@@ -740,9 +763,7 @@ module.exports = function brancherOperateur(app, o) {
     const h = horodatage(), jl = jourLongDe(c.jour || jourParis());
     const texte = 'Tiinda Brazzaville : clôture du ' + jl + ' (faite à ' + h.hB + ' Brazzaville, ' + h.hP + ' Paris) par ' + nom + ', ' + etat + '. Attendu ' + f(c.attendu) + ' FCFA, compté ' + f(c.compte) + ' FCFA (fond ' + f(c.fond) + '). Banque : ' + f(c.banque) + ' FCFA.';
     const tel = process.env.OP_ALERTE_TEL;
-    if (tel && process.env.TWILIO_SMS_FROM && twilio) {
-      try { await twilio.messages.create({ from: process.env.TWILIO_SMS_FROM, to: tel, body: texte }); } catch (e) { console.warn('SMS alerte clôture :', e.message); }
-    }
+    if (tel) await envoyerWhatsApp(tel, { sid: process.env.TWILIO_WA_ALERTE_SID, vars: { '1': texte }, texte: 'Alerte Tiinda : ' + texte, motif: 'clôture' });
     const mail = process.env.ADMIN_EMAIL, cle = process.env.RESEND_API_KEY;
     if (mail && cle) {
       const couleur = c.ecart === 0 ? '#0B7A4B' : '#B42318';
@@ -1146,7 +1167,7 @@ module.exports = function brancherOperateur(app, o) {
     } catch (err) { erreurServeur(res, 'station depot', err); }
   });
 
-  /* Débrancher : le port se libère, le téléphone va dans la première case libre du casier, le client reçoit un SMS. */
+  /* Débrancher : le port se libère, le téléphone va dans la première case libre du casier, le client reçoit un WhatsApp. */
   app.post('/op/station/debrancher', requireOp, async (req, res) => {
     try {
       if (!db) return pasDeBase(res);
@@ -1165,10 +1186,12 @@ module.exports = function brancherOperateur(app, o) {
         if (error && /duplicate|unique/i.test(error.message || '')) continue;
         if (error) return res.json({ ok: false, error: 'enregistrement_impossible' });
         Object.assign(dep, maj);
-        let sms = false;
-        if (dep.telephone && twilio && process.env.TWILIO_SMS_FROM) {
-          const texte = 'Colispo : votre telephone est pret (ticket ' + dep.code_ticket + '). Retrait avec votre ticket. Garde gratuite ' + Math.round(cfg.garde_gratuite_min / 60 * 10) / 10 + ' h, puis ' + cfg.garde_heure_fcfa + ' F/h.';
-          try { await twilio.messages.create({ from: process.env.TWILIO_SMS_FROM, to: dep.telephone, body: texte }); sms = true; } catch (e) { console.warn('SMS station :', e.message); }
+        let sms = false;   // « sms » garde son nom pour l'écran de caisse : vrai = message WhatsApp parti
+        if (dep.telephone) {
+          const garde = String(Math.round(cfg.garde_gratuite_min / 60 * 10) / 10).replace('.', ',');
+          const texte = 'Colispo : votre téléphone est prêt (ticket ' + dep.code_ticket + '). Retrait avec votre ticket. Garde gratuite ' + garde + ' h, puis ' + cfg.garde_heure_fcfa + ' F/h.';
+          const r = await envoyerWhatsApp(dep.telephone, { sid: process.env.TWILIO_WA_BORNE_SID, vars: { '1': dep.code_ticket, '2': garde, '3': String(cfg.garde_heure_fcfa) }, texte, motif: 'station' });
+          sms = r.ok;
           if (sms) await db.from('borne_depots').update({ sms_pret: true }).eq('id', dep.id);
         }
         await journal(req.op, 'borne_debranche', dep.code_ticket, { place: dep.place, case_no: c, sms });
@@ -1473,7 +1496,7 @@ module.exports = function brancherOperateur(app, o) {
     } catch (err) { erreurServeur(res, 'admin recharges', err); }
   });
 
-  // Crée un code de recharge réservé au numéro du client et l'envoie par SMS.
+  // Crée un code de recharge réservé au numéro du client et l'envoie par WhatsApp.
   app.post('/admin/recharges-op/envoyer', requireAdmin, async (req, res) => {
     try {
       const id = (req.body || {}).id;
@@ -1493,23 +1516,10 @@ module.exports = function brancherOperateur(app, o) {
       const montantTxt = Number(dem.montant_eur).toFixed(2).replace('.', ',') + ' €';
       const texte = 'Tiinda : votre code de recharge de ' + montantTxt + ' est ' + code
         + '. Saisissez-le dans votre espace sur tiinda.com (Mon solde). Reçu ' + dem.numero + '.';
-      /* Envoi par WhatsApp d'abord (modèle approuvé TWILIO_WA_RECHARGE_SID, 3 variables : montant, code, n° de reçu),
-         sinon par SMS. */
-      let smsOk = false, smsErreur = null, canal = null;
-      if (process.env.TWILIO_WHATSAPP_FROM && process.env.TWILIO_WA_RECHARGE_SID) {
-        try {
-          await twilio.messages.create({
-            from: 'whatsapp:' + process.env.TWILIO_WHATSAPP_FROM, to: 'whatsapp:' + dem.telephone,
-            contentSid: process.env.TWILIO_WA_RECHARGE_SID,
-            contentVariables: JSON.stringify({ '1': montantTxt, '2': code, '3': dem.numero }),
-          });
-          smsOk = true; canal = 'whatsapp';
-        } catch (e) { smsErreur = 'WhatsApp : ' + e.message; console.error('whatsapp recharge op:', e.message); }
-      }
-      if (!smsOk && process.env.TWILIO_SMS_FROM) {
-        try { await twilio.messages.create({ from: process.env.TWILIO_SMS_FROM, to: dem.telephone, body: texte }); smsOk = true; canal = 'sms'; }
-        catch (e) { smsErreur = (smsErreur ? smsErreur + ' ; ' : '') + 'SMS : ' + e.message; console.error('sms recharge op:', e.message); }
-      } else if (!smsOk && !smsErreur) smsErreur = 'ni WhatsApp ni SMS configurés';
+      /* Envoi par WhatsApp (modèle approuvé TWILIO_WA_RECHARGE_SID, 3 variables : montant, code, n° de reçu).
+         Plus de SMS : ils n'arrivent pas au Congo (sauf si SMS_SECOURS = 1). */
+      const envoi = await envoyerWhatsApp(dem.telephone, { sid: process.env.TWILIO_WA_RECHARGE_SID, vars: { '1': montantTxt, '2': code, '3': dem.numero }, texte, motif: 'recharge' });
+      const smsOk = envoi.ok, smsErreur = envoi.erreur, canal = envoi.canal;
       await db.from('recharges_operateur').update({ statut: 'envoye', code, envoye_le: now(), sms_ok: smsOk }).eq('id', id);
       res.json({ ok: true, code, sms_ok: smsOk, canal, sms_erreur: smsErreur, texte, telephone: dem.telephone });
     } catch (err) { erreurServeur(res, 'admin envoyer recharge', err); }
