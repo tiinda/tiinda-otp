@@ -3414,6 +3414,158 @@ app.get('/admin/ecran', requireAdmin, async (req, res) => {
   }
 });
 
+/* ── « Acheter pour moi » : Tiinda achète l'article pour le client, payé avec son solde ──
+   Règles : article de 50 € à 300 € (prix × quantité), commission 7 %, tous les forfaits.
+   L'expédition vers le Congo reste à part : elle se paie à la demande d'envoi, selon le forfait. */
+const ACHAT_MIN = 50, ACHAT_MAX = 300, ACHAT_COMMISSION = 0.07;
+const ACHAT_CATEGORIES = ['vetements', 'chaussures', 'electromenager', 'high_tech', 'beaute', 'autre'];
+const ACHAT_DETAILS = ['taille', 'couleur', 'pointure', 'modele', 'poids', 'dimensions', 'teinte', 'contenance', 'variante'];
+const ACHAT_STATUTS = ['demande', 'commande', 'recu', 'annule'];
+const arrondi2 = function (n) { return Math.round(Number(n) * 100) / 100; };
+
+async function alerteAchat(texte) {
+  try {
+    const tel = process.env.OP_ALERTE_TEL;
+    if (tel && client && process.env.TWILIO_WHATSAPP_FROM) {
+      const msg = { from: 'whatsapp:' + process.env.TWILIO_WHATSAPP_FROM, to: 'whatsapp:' + String(tel).replace(/\s+/g, '') };
+      if (process.env.TWILIO_WA_ALERTE_SID) { msg.contentSid = process.env.TWILIO_WA_ALERTE_SID; msg.contentVariables = JSON.stringify({ '1': texte }); }
+      else msg.body = 'Alerte Tiinda : ' + texte;
+      await client.messages.create(msg);
+    }
+  } catch (e) { console.warn('alerte achat WhatsApp :', e.message); }
+  try {
+    const mail = process.env.ADMIN_EMAIL;
+    if (mail && RESEND_API_KEY) {
+      await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: 'Bearer ' + RESEND_API_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: EXPEDITEUR, to: mail, subject: 'Nouvelle demande « Acheter pour moi »', html: '<p>' + texte + '</p>' }) });
+    }
+  } catch (e) { console.warn('alerte achat e-mail :', e.message); }
+}
+
+// (CLIENT) Nouvelle demande : vérifie les limites, bloque le total sur le solde, enregistre.
+app.post('/achats', requireAuth, async (req, res) => {
+  try {
+    if (!db) return res.json({ ok: false, error: 'no_db' });
+    if (!rateLimit('achat:' + req.clientPhone, 10, 3600000)) return res.status(429).json({ ok: false, error: 'too_many_requests' });
+    const b = req.body || {};
+    const categorie = ACHAT_CATEGORIES.indexOf(b.categorie) >= 0 ? b.categorie : null;
+    const etat = b.etat === 'occasion' ? 'occasion' : 'neuf';
+    const lien = String(b.lien || '').trim().slice(0, 1000);
+    const prix = arrondi2(String(b.prix || '').replace(',', '.'));
+    const quantite = Math.min(Math.max(parseInt(b.quantite || 1, 10) || 1, 1), 20);
+    if (!categorie) return res.json({ ok: false, error: 'categorie', message: 'Choisissez le type d’article.' });
+    if (!/^https?:\/\/\S+\.\S+/i.test(lien)) return res.json({ ok: false, error: 'lien', message: 'Collez le lien complet de l’article (commençant par https://).' });
+    if (!(prix > 0)) return res.json({ ok: false, error: 'prix', message: 'Indiquez le prix affiché sur le site.' });
+    const montant = arrondi2(prix * quantite);
+    if (montant < ACHAT_MIN || montant > ACHAT_MAX) {
+      return res.json({ ok: false, error: 'limite', message: 'Le montant de l’article doit être compris entre ' + ACHAT_MIN + ' € et ' + ACHAT_MAX + ' € (actuellement ' + montant.toFixed(2).replace('.', ',') + ' €).' });
+    }
+    const details = {};
+    const src = (b.details && typeof b.details === 'object') ? b.details : {};
+    ACHAT_DETAILS.forEach(function (k) { const v = String(src[k] || '').trim().slice(0, 120); if (v) details[k] = v; });
+    const remarque = String(b.remarque || '').trim().slice(0, 500) || null;
+    const commission = arrondi2(montant * ACHAT_COMMISSION);
+    const total = arrondi2(montant + commission);
+
+    const { data: cli } = await db.from('clients').select('id, prenom, nom, tiinda_id, wallet_balance').eq('phone', req.clientPhone).limit(1).maybeSingle();
+    if (!cli) return res.json({ ok: false, error: 'client_not_found' });
+    const solde = Number(cli.wallet_balance || 0);
+    if (solde < total) return res.json({ ok: false, error: 'solde_insuffisant', total: total, solde: solde });
+
+    const d = new Date();
+    const reference = 'ACH-' + String(d.getFullYear()).slice(2) + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0')
+      + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+
+    // Débit d'abord (comme pour l'expédition), puis enregistrement ; remboursé si l'enregistrement échoue.
+    await db.from('clients').update({ wallet_balance: arrondi2(solde - total) }).eq('id', cli.id);
+    await db.from('recharges').insert({ client_id: cli.id, montant: -total, moyen: 'achat', statut: 'valide', reference: reference });
+    const { data: achat, error: errAchat } = await db.from('achats').insert({
+      reference: reference, client_id: cli.id, categorie: categorie, etat: etat, lien: lien, prix: prix, quantite: quantite,
+      details: details, remarque: remarque, commission: commission, total: total, statut: 'demande',
+    }).select('*').maybeSingle();
+    if (errAchat || !achat) {
+      console.error('achat insert:', errAchat && errAchat.message);
+      await creditWallet(cli.id, total, 'remboursement_achat', reference);
+      return res.json({ ok: false, error: 'server_error', message: 'La demande n’a pas pu être enregistrée. Votre solde n’a pas été débité.' });
+    }
+    alerteAchat('Nouvelle demande Acheter pour moi ' + reference + ' de ' + (cli.prenom || '') + ' ' + (cli.nom || '') + ' (' + (cli.tiinda_id || '') + ') : '
+      + montant.toFixed(2).replace('.', ',') + ' € + commission, total ' + total.toFixed(2).replace('.', ',') + ' € bloqué. ' + lien).catch(function () {});
+    res.json({ ok: true, achat: achat, balance: arrondi2(solde - total) });
+  } catch (err) {
+    console.error('achats post error:', err.message);
+    res.status(500).json({ ok: false, error: 'server_error' });
+  }
+});
+
+// (CLIENT) Mes demandes.
+app.get('/achats', requireAuth, async (req, res) => {
+  try {
+    if (!db) return res.json({ ok: false, error: 'no_db' });
+    const { data: cli } = await db.from('clients').select('id').eq('phone', req.clientPhone).limit(1).maybeSingle();
+    if (!cli) return res.json({ ok: false, error: 'client_not_found' });
+    const { data } = await db.from('achats').select('reference, categorie, etat, lien, prix, quantite, details, remarque, commission, total, statut, colis_tnd, created_at')
+      .eq('client_id', cli.id).order('created_at', { ascending: false }).limit(50);
+    res.json({ ok: true, achats: data || [] });
+  } catch (err) {
+    console.error('achats get error:', err.message);
+    res.status(500).json({ ok: false, error: 'server_error' });
+  }
+});
+
+// (ADMIN) Toutes les demandes, avec le client.
+app.get('/admin/achats', requireAdmin, async (req, res) => {
+  try {
+    if (!db) return res.json({ ok: false, error: 'no_db' });
+    let q = db.from('achats').select('*').order('created_at', { ascending: false }).limit(200);
+    if (req.query.statut && ACHAT_STATUTS.indexOf(req.query.statut) >= 0) q = q.eq('statut', req.query.statut);
+    const { data } = await q;
+    const ids = Array.from(new Set((data || []).map(function (a) { return a.client_id; }).filter(Boolean)));
+    const clients = {};
+    if (ids.length) {
+      const { data: cl } = await db.from('clients').select('id, prenom, nom, tiinda_id, phone, offre').in('id', ids);
+      (cl || []).forEach(function (c) { clients[c.id] = c; });
+    }
+    res.json({ ok: true, achats: (data || []).map(function (a) { return Object.assign({}, a, { client: clients[a.client_id] || null }); }) });
+  } catch (err) {
+    console.error('admin achats error:', err.message);
+    res.status(500).json({ ok: false, error: 'server_error' });
+  }
+});
+
+// (ADMIN) Faire avancer une demande : commande, recu (avec le numéro TND), ou annule (rembourse le solde, une seule fois).
+app.post('/admin/achats/update', requireAdmin, async (req, res) => {
+  try {
+    if (!db) return res.json({ ok: false, error: 'no_db' });
+    const b = req.body || {};
+    const { data: a } = await db.from('achats').select('*').eq('id', b.id).maybeSingle();
+    if (!a) return res.json({ ok: false, error: 'introuvable' });
+    if (a.statut === 'annule') return res.json({ ok: false, error: 'deja_annule' });
+    const maj = { updated_at: new Date().toISOString() };
+    if (b.note_admin !== undefined) maj.note_admin = String(b.note_admin || '').slice(0, 500) || null;
+    if (b.colis_tnd !== undefined) {
+      const tnd = String(b.colis_tnd || '').trim().toUpperCase();
+      if (tnd && !/^TND\d{9}$/.test(tnd)) return res.json({ ok: false, error: 'tnd', message: 'Numéro attendu : TND suivi de 9 chiffres.' });
+      maj.colis_tnd = tnd || null;
+    }
+    if (b.statut !== undefined) {
+      if (ACHAT_STATUTS.indexOf(b.statut) < 0) return res.json({ ok: false, error: 'statut' });
+      maj.statut = b.statut;
+    }
+    if (maj.statut === 'annule') {
+      // Verrou : on ne passe à « annule » que si ce n'est pas déjà fait, puis on rembourse.
+      const { data: pris } = await db.from('achats').update(maj).eq('id', a.id).neq('statut', 'annule').select('id');
+      if (!pris || !pris.length) return res.json({ ok: false, error: 'deja_annule' });
+      const balance = await creditWallet(a.client_id, a.total, 'remboursement_achat', a.reference);
+      return res.json({ ok: true, rembourse: Number(a.total), balance: balance });
+    }
+    await db.from('achats').update(maj).eq('id', a.id);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('admin achats update error:', err.message);
+    res.status(500).json({ ok: false, error: 'server_error' });
+  }
+});
+
 /* ── Espace opérateur de l'agence de Brazzaville (routes /op/*) ─────────── */
 verifierSessionScan = require('./operateur')(app, {
   db, twilio: client, rateLimit, clientIp, b64url, SESSION_KEY, base32Decode, totpCode,
