@@ -180,7 +180,7 @@ const CHAMPS_CLIENT_WEBHOOK = 'id, tiinda_id, prenom, email, wallet_balance, off
 
 async function trouverClientCommande(order, email, shopCustId) {
   // a) identifiant Tiinda envoyé par le site au moment du paiement
-  const tid = attributCommande(order, 'tiinda_id').toUpperCase();
+  const tid = normaliserTiindaId(attributCommande(order, 'tiinda_id'));
   if (tid) {
     const { data } = await db.from('clients').select(CHAMPS_CLIENT_WEBHOOK).eq('tiinda_id', tid).limit(1).maybeSingle();
     if (data) return data;
@@ -519,23 +519,48 @@ async function findClientByPhone(select, phone) {
   return null;
 }
 
-/* ── 3) Génère le PROCHAIN identifiant TIINDA (ex : TIINDA000248) ──────────
-   On lit le dernier identifiant existant, on prend son numéro et on l'incrémente.
-   La numérotation démarre à 248 (pour continuer après la maquette). */
+/* ── 3) IDENTIFIANT CLIENT TIINDA (format court, ex : TI7K4R) ─────────────
+   « TI » + 4 caractères tirés au hasard dans un alphabet réduit : uniquement
+   des caractères qu'on ne confond pas, à l'écrit comme au téléphone.
+   Exclus : 0 O Q D, 1 I L T, 2 Z, 5 S, 8 B, U V, M N, P.
+   17 symboles → 83 521 codes à 4 caractères. Quand il devient difficile d'en
+   trouver un libre, on passe automatiquement à 5 caractères (1,4 million).
+   Les anciens identifiants TIINDA000248 restent valables partout. */
+const ID_ALPHABET = '34679ACEFGHJKRWXY';
+const ID_PREFIXE = 'TI';
+const ID_RE_COURT = new RegExp('^' + ID_PREFIXE + '[' + ID_ALPHABET + ']{4,6}$');
+const ID_RE_ANCIEN = /^TIINDA\d{6}$/;
+
+function tirerCodeClient(longueur) {
+  let c = ID_PREFIXE;
+  for (let i = 0; i < longueur; i++) c += ID_ALPHABET[crypto.randomInt(0, ID_ALPHABET.length)];
+  return c;
+}
+
+/* Nettoie un identifiant saisi par un client, un opérateur ou lu par le PDA :
+   majuscules, sans espaces ni tirets, et « T1 » lu à la place de « TI » corrigé. */
+function normaliserTiindaId(saisie) {
+  let id = String(saisie || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (/^T1/.test(id) && !/^T1INDA/.test(id)) id = 'TI' + id.slice(2);
+  if (/^T1INDA/.test(id)) id = 'TIINDA' + id.slice(6);
+  return id;
+}
+
+/* Vrai si l'identifiant a un format Tiinda valide (nouveau ou ancien). */
+function estTiindaId(id) {
+  const n = normaliserTiindaId(id);
+  return ID_RE_COURT.test(n) || ID_RE_ANCIEN.test(n);
+}
+
+/* Tire un identifiant libre. 4 caractères d'abord, 5 si trop de codes sont pris. */
 async function nextTiindaId() {
-  const START = 248;
-  if (!db) return 'TIINDA' + String(START).padStart(6, '0');
-  const { data } = await db
-    .from('clients')
-    .select('tiinda_id')
-    .order('created_at', { ascending: false })
-    .limit(50);
-  let max = START - 1;
-  (data || []).forEach((row) => {
-    const n = parseInt(String(row.tiinda_id || '').replace(/\D/g, ''), 10);
-    if (!isNaN(n) && n > max) max = n;
-  });
-  return 'TIINDA' + String(max + 1).padStart(6, '0');
+  if (!db) return tirerCodeClient(4);
+  for (const longueur of [4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6]) {
+    const id = tirerCodeClient(longueur);
+    const { data } = await db.from('clients').select('id').eq('tiinda_id', id).limit(1).maybeSingle();
+    if (!data) return id;
+  }
+  return tirerCodeClient(6);
 }
 
 /* Récupère un client par téléphone, ou le crée s'il n'existe pas encore. */
@@ -562,7 +587,7 @@ async function getOrCreateClient(phone, info = {}) {
   if (info.password) insert.password_hash = hashPassword(info.password);
   // Parrainage : si un code parrain valide est fourni, on le relie.
   if (info.ref) {
-    const refCode = String(info.ref).trim().toUpperCase();
+    const refCode = normaliserTiindaId(info.ref);
     const { data: parrain } = await db.from('clients').select('id').eq('tiinda_id', refCode).limit(1).maybeSingle();
     if (parrain) insert.parrain_id = parrain.id;
   }
@@ -572,7 +597,12 @@ async function getOrCreateClient(phone, info = {}) {
     const { data: inf } = await db.from('influenceurs').select('code').eq('code', codeInf).eq('actif', true).limit(1).maybeSingle();
     if (inf) insert.code_influenceur = inf.code;
   }
-  const { data: created, error } = await db.from('clients').insert(insert).select().single();
+  let { data: created, error } = await db.from('clients').insert(insert).select().single();
+  // Très rare : identifiant pris entre-temps → on en tire un autre et on réessaie.
+  for (let essai = 0; error && error.code === '23505' && /tiinda_id/.test(error.message || '') && essai < 3; essai++) {
+    insert.tiinda_id = await nextTiindaId();
+    ({ data: created, error } = await db.from('clients').insert(insert).select().single());
+  }
   if (error) { console.error('create client error:', error.message); return null; }
   return created;
 }
@@ -1451,7 +1481,7 @@ app.post('/whatsapp/incoming', express.urlencoded({ extended: false }), async (r
         }
         // Pas reconnu → on demande l'identifiant.
         waState.set(from, { step: 'await_id' });
-        return res.send(twiml('Pour vous identifier, envoyez votre *identifiant Tiinda* (ex : TIINDA000248).'));
+        return res.send(twiml('Pour vous identifier, envoyez votre *identifiant Tiinda* (ex : TI7K4R).'));
       }
       if (body === '2') {
         waState.set(from, { step: 'chat' });
@@ -1471,8 +1501,8 @@ app.post('/whatsapp/incoming', express.urlencoded({ extended: false }), async (r
 
     // 3) Saisie de l'identifiant Tiinda.
     if (st.step === 'await_id') {
-      const id = bodyRaw.toUpperCase().replace(/[^A-Z0-9]/g, '');
-      if (db && /^TIINDA\d+/.test(id)) {
+      const id = normaliserTiindaId(bodyRaw);
+      if (db && estTiindaId(id)) {
         const { data: cli } = await db.from('clients').select('prenom, tiinda_id, offre, wallet_balance').eq('tiinda_id', id).limit(1).maybeSingle();
         if (cli) {
           waState.set(from, { step: 'chat', tiinda_id: cli.tiinda_id });
@@ -1481,7 +1511,7 @@ app.post('/whatsapp/incoming', express.urlencoded({ extended: false }), async (r
             + 'Comment puis-je vous aider ?'));
         }
       }
-      return res.send(twiml('❌ Identifiant introuvable. Vérifiez le format (TIINDA…) ou tapez *menu*.'));
+      return res.send(twiml('❌ Identifiant introuvable. Vérifiez votre identifiant (ex : TI7K4R) ou tapez *menu*.'));
     }
 
     // 4) Suivi d'un colis.
@@ -2720,7 +2750,7 @@ app.post('/admin/factures/create', requireAdmin, async (req, res) => {
   try {
     if (!db) return res.json({ ok: false, error: 'no_db' });
     const b = req.body || {};
-    const tid = String(b.tiinda_id || '').trim().toUpperCase();
+    const tid = normaliserTiindaId(b.tiinda_id);
     const { data: cli } = await db.from('clients').select('id').eq('tiinda_id', tid).limit(1).maybeSingle();
     if (!cli) return res.json({ ok: false, error: 'client_introuvable' });
     const inv = await emitInvoice(cli.id, b.description, b.montant, b.ref);
