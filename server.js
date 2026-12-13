@@ -620,7 +620,7 @@ async function getOrCreateClient(phone, info = {}) {
      1. le numéro a déjà été vérifié une fois
      2. le numéro appartient déjà à un client
      3. le dernier code date de moins d'une minute
-     4. trois codes ont déjà été envoyés à ce numéro
+     4. deux codes ont déjà été envoyés à ce numéro dans les dernières 24 h
      5. l'indicatif n'est pas desservi par Tiinda
      6. le plafond global du jour est atteint
 
@@ -636,7 +636,8 @@ async function getOrCreateClient(phone, info = {}) {
      create index if not exists otp_log_dernier_idx on otp_log (dernier);
    ───────────────────────────────────────────────────────────────────────── */
 const OTP_DELAI_MS   = 60 * 1000;   // 60 secondes entre deux codes
-const OTP_MAX_NUMERO = 3;           // 3 codes maximum par numéro
+const OTP_MAX_NUMERO = 2;           // 2 envois de code par numéro (le premier + 1 renvoi)
+const OTP_ATTENTE_MS = 24 * 3600 * 1000; // puis 24 h d'attente avant de pouvoir recommencer
 const OTP_MAX_JOUR   = 100;         // plafond global de sécurité sur 24 h
 const OTP_INDICATIFS = ['+243', '+242', '+33', '+32', '+41', '+49', '+39', '+34', '+44'];
 
@@ -673,8 +674,11 @@ async function otpAutorise(phone) {
     if (data.verifie) {
       return { ok: false, raison: 'verifie', message: 'Ce numéro a déjà été vérifié. Connectez-vous avec votre email et votre mot de passe.' };
     }
-    if ((data.envois || 0) >= OTP_MAX_NUMERO) {
-      return { ok: false, raison: 'quota', message: 'Trop de codes demandés pour ce numéro. Écrivez-nous sur WhatsApp.' };
+    const depuis = Date.now() - new Date(data.dernier).getTime();
+    if ((data.envois || 0) >= OTP_MAX_NUMERO && depuis < OTP_ATTENTE_MS) {
+      const h = Math.ceil((OTP_ATTENTE_MS - depuis) / 3600000);
+      return { ok: false, raison: 'quota', reste_h: h,
+        message: 'Vous avez utilisé vos ' + OTP_MAX_NUMERO + ' envois de code. Vous pourrez en redemander un dans ' + h + ' h. Besoin d’aide ? Écrivez-nous sur WhatsApp.' };
     }
     const reste = OTP_DELAI_MS - (Date.now() - new Date(data.dernier).getTime());
     if (reste > 0) {
@@ -693,12 +697,16 @@ async function otpAutorise(phone) {
 async function otpEnregistre(phone) {
   if (!db) return;
   try {
-    const { data } = await db.from('otp_log').select('envois').eq('phone', phone).maybeSingle();
+    const { data } = await db.from('otp_log').select('envois, dernier').eq('phone', phone).maybeSingle();
+    // Après 24 h d'attente, le compteur repart à zéro.
+    const ancien = data && data.dernier && (Date.now() - new Date(data.dernier).getTime() >= OTP_ATTENTE_MS);
+    const envois = (ancien ? 0 : ((data && data.envois) || 0)) + 1;
     await db.from('otp_log').upsert({
       phone,
-      envois: ((data && data.envois) || 0) + 1,
+      envois: envois,
       dernier: new Date().toISOString(),
     });
+    return envois;
   } catch (e) { console.error('otp_log envoi:', e.message); }
 }
 
@@ -749,13 +757,13 @@ app.post('/send', verifyShopifyProxy, async (req, res) => {
     const garde = await otpAutorise(phone);
     if (!garde.ok) {
       console.log('otp refuse', phone, garde.raison);
-      return res.json({ ok: false, error: garde.raison, message: garde.message, reste: garde.reste });
+      return res.json({ ok: false, error: garde.raison, message: garde.message, reste: garde.reste, reste_h: garde.reste_h });
     }
 
     const canal = await envoyerCodeOtp(phone, String(req.body.channel || '').toLowerCase());
-    await otpEnregistre(phone);
-    console.log('otp envoyé', phone, 'par', canal);
-    res.json({ ok: true, canal: canal });
+    const envois = (await otpEnregistre(phone)) || 1;
+    console.log('otp envoyé', phone, 'par', canal, '(' + envois + '/' + OTP_MAX_NUMERO + ')');
+    res.json({ ok: true, canal: canal, essais_restants: Math.max(0, OTP_MAX_NUMERO - envois) });
   } catch (err) {
     console.error('send error:', (err.code || '') + ' ' + err.message);
     res.status(500).json({ ok: false, error: 'send_failed' });
