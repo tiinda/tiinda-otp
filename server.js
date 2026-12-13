@@ -480,7 +480,14 @@ function verifyShopifyProxy(req, res, next) {
 /* ── 2) Normalisation du numéro au format E.164 ─────────────────────────── */
 function toE164(phone) {
   if (!phone) return '';
-  const digits = String(phone).trim().replace(/\D/g, '');
+  let digits = String(phone).trim().replace(/\D/g, '');
+  if (digits.indexOf('00') === 0) digits = digits.slice(2);
+  // Congo-Brazzaville : format +242 XX XXX XX XX, soit 9 chiffres après 242
+  // (+242 06 586 84 41 = +242065868441). Le 0 fait partie du numéro :
+  // si le site l'a retiré (8 chiffres après 242), on le remet.
+  if (/^242[1-9]\d{7}$/.test(digits)) digits = '2420' + digits.slice(3);
+  // France, Belgique, Suisse, Allemagne, Italie, Espagne, Royaume-Uni : pas de 0 après l'indicatif.
+  digits = digits.replace(/^(33|32|41|49|44)0+/, '$1');
   return '+' + digits;
 }
 
@@ -567,8 +574,9 @@ async function nextTiindaId() {
 async function getOrCreateClient(phone, info = {}) {
   if (!db) return null;
   // Déjà existant ?
-  const { data: existing } = await db
-    .from('clients').select('*').eq('phone', phone).limit(1).maybeSingle();
+  // Recherche tolérante (0 présent ou non après l'indicatif) pour ne pas
+  // créer de doublon si le client s'est inscrit avec l'ancien format.
+  const existing = await findClientByPhone('*', phone);
   if (existing) return existing;
   // Sinon on le crée avec un identifiant unique.
   const tiinda_id = await nextTiindaId();
@@ -706,7 +714,31 @@ async function otpMarqueVerifie(phone) {
   } catch (e) { console.error('otp_log verifie:', e.message); }
 }
 
-/* ── 4) Route : envoi du code (WhatsApp ou SMS selon OTP_CHANNEL) ────────── */
+/* ── 4) Route : envoi du code ─────────────────────────────────────────────
+   WhatsApp en priorité (moins cher), SMS en secours :
+     - on tente d'abord WhatsApp ;
+     - si Twilio refuse WhatsApp (expéditeur non configuré, numéro sans
+       WhatsApp…), on renvoie aussitôt le code par SMS ;
+     - le site peut forcer le SMS en envoyant { channel: 'sms' }
+       (ex. bouton « Recevoir par SMS »).
+   OTP_CHANNEL (Render) : 'whatsapp' (défaut) ou 'sms' pour couper WhatsApp.
+   La réponse indique le canal utilisé : { ok: true, canal: 'whatsapp' | 'sms' }. */
+async function envoyerCodeOtp(phone, canalDemande) {
+  const service = client.verify.v2.services(TWILIO_VERIFY_SERVICE_SID);
+  const parDefaut = (process.env.OTP_CHANNEL || 'whatsapp').toLowerCase() === 'sms' ? 'sms' : 'whatsapp';
+  const canal = canalDemande === 'sms' ? 'sms' : parDefaut;
+  if (canal === 'whatsapp') {
+    try {
+      await service.verifications.create({ to: phone, channel: 'whatsapp' });
+      return 'whatsapp';
+    } catch (e) {
+      console.warn('otp whatsapp refusé (' + (e.code || '') + ') : ' + e.message + ' → envoi par SMS');
+    }
+  }
+  await service.verifications.create({ to: phone, channel: 'sms' });
+  return 'sms';
+}
+
 app.post('/send', verifyShopifyProxy, async (req, res) => {
   try {
     if (!rateLimit('send:' + clientIp(req), 8, 600000)) return res.status(429).json({ ok: false, error: 'too_many_requests' });
@@ -720,12 +752,12 @@ app.post('/send', verifyShopifyProxy, async (req, res) => {
       return res.json({ ok: false, error: garde.raison, message: garde.message, reste: garde.reste });
     }
 
-    await client.verify.v2.services(TWILIO_VERIFY_SERVICE_SID)
-      .verifications.create({ to: phone, channel: process.env.OTP_CHANNEL || 'whatsapp' });
+    const canal = await envoyerCodeOtp(phone, String(req.body.channel || '').toLowerCase());
     await otpEnregistre(phone);
-    res.json({ ok: true });
+    console.log('otp envoyé', phone, 'par', canal);
+    res.json({ ok: true, canal: canal });
   } catch (err) {
-    console.error('send error:', err.message);
+    console.error('send error:', (err.code || '') + ' ' + err.message);
     res.status(500).json({ ok: false, error: 'send_failed' });
   }
 });
