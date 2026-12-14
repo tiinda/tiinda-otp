@@ -1129,7 +1129,8 @@ app.post('/colis/declare', requireAuth, async (req, res) => {
     sendDeclarationEmail(cli, data);
     // Enregistre le n° transporteur chez Track123 pour le suivi automatique.
     if (data.tracking_externe) track123Import(data.tracking_externe);
-    // Récompense parrainage : au 1er colis du filleul, on crédite son parrain de 5 €.
+    // Récompense parrainage : au 1er colis du filleul, on crédite son parrain de 1,50 € (environ 984 FCFA).
+    const PARRAINAGE_EUR = 1.5;
     if (cli.parrain_id) {
       (async function () {
         try {
@@ -1137,8 +1138,8 @@ app.post('/colis/declare', requireAuth, async (req, res) => {
           if (count === 1) {
             const { data: p } = await db.from('clients').select('wallet_balance').eq('id', cli.parrain_id).maybeSingle();
             if (p) {
-              await db.from('clients').update({ wallet_balance: Number(p.wallet_balance || 0) + 5 }).eq('id', cli.parrain_id);
-              await db.from('recharges').insert({ client_id: cli.parrain_id, montant: 5, moyen: 'parrainage', statut: 'valide' });
+              await db.from('clients').update({ wallet_balance: Math.round((Number(p.wallet_balance || 0) + PARRAINAGE_EUR) * 100) / 100 }).eq('id', cli.parrain_id);
+              await db.from('recharges').insert({ client_id: cli.parrain_id, montant: PARRAINAGE_EUR, moyen: 'parrainage', statut: 'valide' });
             }
           }
         } catch (e) { console.error('referral reward error:', e.message); }
@@ -2920,7 +2921,7 @@ app.get('/activity', requireAuth, async (req, res) => {
       const m = Number(r.montant || 0);
       const isReward = r.moyen === 'parrainage';
       events.push({ type: 'wallet', when: r.created_at,
-        title: isReward ? 'Récompense parrainage +' + m + ' €' : (m >= 0 ? 'Recharge de ' + m + ' €' : 'Débit de ' + Math.abs(m) + ' €'),
+        title: isReward ? 'Récompense parrainage +' + m.toFixed(2).replace('.', ',') + ' €' : (m >= 0 ? 'Recharge de ' + m + ' €' : 'Débit de ' + Math.abs(m) + ' €'),
         detail: isReward ? 'Un filleul a effectué son premier envoi.' : (r.moyen === 'code' ? 'Par code de recharge' : (r.moyen === 'carte' ? 'Par carte bancaire' : (r.moyen === 'sms' ? 'Notification SMS' : ''))) });
     });
     events.sort(function (a, b) { return new Date(b.when) - new Date(a.when); });
@@ -3005,6 +3006,7 @@ app.get('/referral', requireAuth, async (req, res) => {
       link: base + '/?ref=' + me.tiinda_id,
       count: (filleuls || []).length,
       gains: gains,
+      valides: (recs || []).length,
       filleuls: (filleuls || []).map(function (f) { return { nom: ((f.prenom || '') + ' ' + (f.nom || '')).trim(), date: f.created_at }; }),
     });
   } catch (err) {
