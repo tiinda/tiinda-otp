@@ -2,7 +2,7 @@
    TIINDA, Backend (Twilio Verify + Supabase)
    ─────────────────────────────────────────────────────────────────────────
    Rôle :
-     1) Vérifier les numéros par WhatsApp/SMS (Twilio Verify).
+     1) Vérifier les numéros par WhatsApp/SMS (code maison, ou Twilio Verify).
      2) Stocker les vraies données dans Supabase : clients, colis, recharges.
 
    Routes :
@@ -731,10 +731,97 @@ async function otpMarqueVerifie(phone) {
        (ex. bouton « Recevoir par SMS »).
    OTP_CHANNEL (Render) : 'whatsapp' (défaut) ou 'sms' pour couper WhatsApp.
    La réponse indique le canal utilisé : { ok: true, canal: 'whatsapp' | 'sms' }. */
+/* ── 4 bis) CODE « MAISON » (sans Twilio Verify) ──────────────────────────
+   Twilio Verify facture 0,05 $ par inscription réussie EN PLUS du message.
+   Ici, le serveur fabrique lui-même le code à 6 chiffres, le garde (haché)
+   dans otp_log et l'envoie par un modèle WhatsApp « Authentification » :
+   on ne paie plus que le message WhatsApp.
+
+   S'active seulement si TWILIO_WA_OTP_SID (modèle d'authentification
+   approuvé, commence par "HX...") est renseigné sur Render. Sans cette
+   variable, rien ne change : Twilio Verify reste utilisé comme avant.
+
+   Secours SMS : par SMS « maison » si TWILIO_SMS_FROM existe, sinon Verify.
+
+   Colonnes à ajouter dans Supabase (SQL Editor), une seule fois :
+     alter table otp_log add column if not exists code_hash   text;
+     alter table otp_log add column if not exists code_expire timestamptz;
+     alter table otp_log add column if not exists essais      integer not null default 0;
+   ───────────────────────────────────────────────────────────────────────── */
+const OTP_VALIDITE_MS = 10 * 60 * 1000;  // code valable 10 minutes
+const OTP_ESSAIS_MAX  = 5;               // 5 saisies fausses puis code annulé
+
+function otpHache(phone, code) {
+  return crypto.createHmac('sha256', SESSION_KEY).update('otp:' + phone + ':' + code).digest('hex');
+}
+
+async function otpGardeCode(phone, code) {
+  if (!db) throw new Error('base indisponible');
+  const { error } = await db.from('otp_log').upsert({
+    phone,
+    code_hash: otpHache(phone, code),
+    code_expire: new Date(Date.now() + OTP_VALIDITE_MS).toISOString(),
+    essais: 0,
+  });
+  if (error) throw new Error('otp_log code: ' + error.message);
+}
+
+async function otpEffaceCode(phone) {
+  if (!db) return;
+  try { await db.from('otp_log').upsert({ phone, code_hash: null, code_expire: null, essais: 0 }); }
+  catch (e) { console.error('otp_log efface:', e.message); }
+}
+
+/* Renvoie true / false si un code maison existe pour ce numéro,
+   ou null s'il n'y en a pas (on retombe alors sur Twilio Verify). */
+async function otpVerifieMaison(phone, code) {
+  if (!db) return null;
+  const { data } = await db.from('otp_log').select('code_hash, code_expire, essais').eq('phone', phone).maybeSingle();
+  if (!data || !data.code_hash) return null;
+  if (!data.code_expire || new Date(data.code_expire).getTime() < Date.now()) { await otpEffaceCode(phone); return false; }
+  if ((data.essais || 0) >= OTP_ESSAIS_MAX) { await otpEffaceCode(phone); return false; }
+  let bon = false;
+  try { bon = crypto.timingSafeEqual(Buffer.from(otpHache(phone, code)), Buffer.from(data.code_hash)); } catch (e) { bon = false; }
+  if (bon) { await otpEffaceCode(phone); return true; }
+  try { await db.from('otp_log').upsert({ phone, essais: (data.essais || 0) + 1 }); } catch (e) {}
+  return false;
+}
+
 async function envoyerCodeOtp(phone, canalDemande) {
-  const service = client.verify.v2.services(TWILIO_VERIFY_SERVICE_SID);
   const parDefaut = (process.env.OTP_CHANNEL || 'whatsapp').toLowerCase() === 'sms' ? 'sms' : 'whatsapp';
   const canal = canalDemande === 'sms' ? 'sms' : parDefaut;
+  const modeleOtp = process.env.TWILIO_WA_OTP_SID;
+  const waFrom = process.env.TWILIO_WHATSAPP_FROM;
+  const smsFrom = process.env.TWILIO_SMS_FROM;
+
+  // Mode maison : actif si le modèle WhatsApp d'authentification est configuré.
+  if (modeleOtp && waFrom && db) {
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    await otpGardeCode(phone, code);
+    if (canal === 'whatsapp') {
+      try {
+        await client.messages.create({
+          from: 'whatsapp:' + waFrom,
+          to: 'whatsapp:' + phone,
+          contentSid: modeleOtp,
+          contentVariables: JSON.stringify({ '1': code }),
+        });
+        return 'whatsapp';
+      } catch (e) {
+        console.warn('otp whatsapp maison refusé (' + (e.code || '') + ') : ' + e.message + ' → secours SMS');
+      }
+    }
+    if (smsFrom) {
+      await client.messages.create({ from: smsFrom, to: phone,
+        body: code + ' est votre code de vérification Tiinda. Il expire dans 10 minutes. Ne le partagez avec personne.' });
+      return 'sms';
+    }
+    // Pas d'expéditeur SMS : on efface le code maison et on passe par Verify.
+    await otpEffaceCode(phone);
+  }
+
+  // Ancien fonctionnement (Twilio Verify), inchangé.
+  const service = client.verify.v2.services(TWILIO_VERIFY_SERVICE_SID);
   if (canal === 'whatsapp') {
     try {
       await service.verifications.create({ to: phone, channel: 'whatsapp' });
@@ -791,9 +878,13 @@ app.post('/verify', verifyShopifyProxy, async (req, res) => {
     const code = String(req.body.code || '').replace(/\D/g, '');
     if (!phone || code.length !== 6) return res.status(400).json({ ok: false, error: 'invalid_input' });
 
-    const check = await client.verify.v2.services(TWILIO_VERIFY_SERVICE_SID)
-      .verificationChecks.create({ to: phone, code });
-    const approved = check.status === 'approved';
+    // Code maison d'abord ; sinon (ancien envoi) vérification par Twilio Verify.
+    let approved = await otpVerifieMaison(phone, code);
+    if (approved === null) {
+      const check = await client.verify.v2.services(TWILIO_VERIFY_SERVICE_SID)
+        .verificationChecks.create({ to: phone, code });
+      approved = check.status === 'approved';
+    }
     if (!approved) return res.json({ ok: false });
 
     // Numéro vérifié : plus jamais d'envoi payant sur ce numéro.
