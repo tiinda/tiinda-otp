@@ -141,13 +141,15 @@ module.exports = function brancherPartenaire(app, o) {
     const { data: clients, error } = await db.from('clients').select('id, tiinda_id, created_at').eq('code_influenceur', inf.code).limit(10000);
     if (error) throw new Error(error.message);
     const ids = (clients || []).map((c) => c.id);
-    const colis = ids.length ? await enMorceaux(ids, (part) => db.from('colis')
-      .select('client_id, expedie_at, frais_envoi, remise, poids, longueur, largeur, hauteur')
-      .in('client_id', part).not('expedie_at', 'is', null)) : [];
+    // select('*') : on ne dépend d'aucune colonne optionnelle (remise, expedie_at…).
+    const colis = ids.length ? await enMorceaux(ids, (part) => db.from('colis').select('*').in('client_id', part)) : [];
+    const PARTIS = ['expedie', 'arrive', 'disponible', 'livre'];
+    const depart = (c) => c.expedie_at || (PARTIS.includes(c.statut) ? (c.updated_at || c.created_at) : null);
     const premier = {};
-    colis.filter((c) => c.expedie_at && fraisColis(c) >= min)
-      .sort((a, b) => String(a.expedie_at).localeCompare(String(b.expedie_at)))
-      .forEach((c) => { if (!premier[c.client_id]) premier[c.client_id] = c.expedie_at; });
+    colis.map((c) => ({ c, d: depart(c) }))
+      .filter((x) => x.d && fraisColis(x.c) >= min)
+      .sort((a, b) => String(a.d).localeCompare(String(b.d)))
+      .forEach((x) => { if (!premier[x.c.client_id]) premier[x.c.client_id] = x.d; });
 
     const lignes = (clients || []).map((c) => ({
       client: c.tiinda_id || '—',
@@ -305,7 +307,9 @@ module.exports = function brancherPartenaire(app, o) {
       if (error) return res.json({ ok: false, error: error.message });
       const liste = [];
       for (const inf of infs || []) {
-        const r = await calculer(inf, req.query.mois);
+        let r;
+        try { r = await calculer(inf, req.query.mois); }
+        catch (e) { console.error('partenaire calcul', inf.code, e.message); return res.json({ ok: false, error: 'Calcul impossible pour ' + inf.code + ' : ' + e.message }); }
         liste.push({
           code: inf.code, nom: inf.nom, actif: inf.actif, telephone: inf.telephone || null,
           acces: inf.totp_secret ? 'actif' : (inf.activation_hash && inf.activation_expire && Date.now() < new Date(inf.activation_expire).getTime() ? 'en_attente' : 'aucun'),
