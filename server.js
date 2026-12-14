@@ -3733,6 +3733,12 @@ verifierSessionScan = require('./operateur')(app, {
   requireAdmin, notifyColisStatus, noterEtapeTiinda, hashPassword, verifyPassword,
 }).verifierSessionScan;
 
+/* ── Espace partenaire des influenceurs (pages /partenaire et /partenaire/admin) ── */
+require('./partenaire')(app, {
+  db, rateLimit, clientIp, b64url, SESSION_KEY, base32Decode, totpCode,
+  requireAdmin, hashPassword, verifyPassword,
+});
+
 app.listen(PORT, () => {
   console.log(`TIINDA backend en écoute sur le port ${PORT}, Supabase: ${db ? 'OK' : 'NON configuré'}`);
 });
