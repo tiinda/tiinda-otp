@@ -48,6 +48,10 @@ td.n,th.n{text-align:right;white-space:nowrap}
 .gris{color:#7a808c}
 .ligne{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid #eceef1;font-size:14px}
 .vide{color:#7a808c;font-size:14px;padding:10px 0}
+.pli{display:flex;justify-content:space-between;align-items:center;gap:10px;width:100%;background:none;border:0;padding:0;margin:0;font:inherit;font-size:16px;font-weight:700;color:#111;text-align:left;cursor:pointer}
+.pli .gris{font-weight:400}
+.pli .chev{width:9px;height:9px;border-right:2px solid #014EF9;border-bottom:2px solid #014EF9;transform:rotate(45deg);margin:0 4px 4px 0;transition:transform .2s;flex:none}
+.pli[aria-expanded="true"] .chev{transform:rotate(-135deg);margin:4px 4px 0 0}
 @media (max-width:720px){
   main{padding:14px}
   .blocs{grid-template-columns:1fr 1fr;gap:8px}
@@ -136,9 +140,11 @@ function partenaire() {
   <p class="info" id="t-reste"></p>
   <div class="deux">
     <div class="carte">
-      <h2>Clients venus avec votre code</h2>
+      <button type="button" class="pli" id="t-pli" aria-expanded="false" aria-controls="t-cli-corps"><span>Clients venus avec votre code <span class="gris" id="t-nb"></span></span><span class="chev" aria-hidden="true"></span></button>
+      <div id="t-cli-corps" class="cache" style="margin-top:10px">
       <table class="tbl-ord"><thead><tr><th>Client</th><th>Inscrit le</th><th>Premier colis</th><th class="n">Commission</th></tr></thead><tbody id="t-lignes"></tbody></table>
       <div class="liste-mob" id="t-mob"></div>
+      </div>
     </div>
     <div class="carte">
       <h2>Historique des paiements</h2>
@@ -192,6 +198,12 @@ function partenaire() {
     try { sessionStorage.removeItem('part_session'); } catch(e){}
     $('qui').textContent = ''; montrer('e-login');
   }
+
+  $('t-pli').onclick = function(){
+    var ouvert = this.getAttribute('aria-expanded') !== 'true';
+    this.setAttribute('aria-expanded', ouvert ? 'true' : 'false');
+    $('t-cli-corps').classList.toggle('cache', !ouvert);
+  };
 
   $('l-ok').onclick = function(){
     var code = $('l-code').value.trim().toUpperCase(), b = this; err('l-err');
@@ -273,6 +285,7 @@ function partenaire() {
     $('t-verse').textContent = fcfa(c.verse_total_fcfa);
     $('t-reste').textContent = 'Depuis le début : ' + c.inscrits_total + ' inscrits, ' + c.premiers_colis_total + ' premiers colis, ' + fcfa(c.gagne_total_fcfa) + ' gagnés. Reste à vous verser : ' + fcfa(c.reste_a_payer_fcfa) + '.';
     $('t-regle').textContent = 'Un client compte quand il s\\'est inscrit avec votre code et que son premier colis est parti vers le Congo, avec au moins ' + fcfa(r.regle.min_frais_fcfa) + ' de frais d\\'envoi. Commission : ' + fcfa(r.partenaire.commission_fcfa) + ' par client.';
+    $('t-nb').textContent = '(' + r.clients.length + ')';
     var tb = $('t-lignes'), mob = $('t-mob'); tb.innerHTML = ''; mob.innerHTML = '';
     if (!r.clients.length) {
       var tr0 = document.createElement('tr'); var td0 = el('td', 'Aucun client ce mois-ci.', 'gris'); td0.colSpan = 4; tr0.appendChild(td0); tb.appendChild(tr0);
