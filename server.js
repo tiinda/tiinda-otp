@@ -3741,6 +3741,9 @@ require('./partenaire')(app, {
   requireAdmin, hashPassword, verifyPassword,
 });
 
+/* ── Publicités du tableau de bord client (pages /pubs/admin, routes /pub) ── */
+require('./pubs')(app, { db, requireAdmin, rateLimit, clientIp });
+
 app.listen(PORT, () => {
   console.log(`TIINDA backend en écoute sur le port ${PORT}, Supabase: ${db ? 'OK' : 'NON configuré'}`);
 });
